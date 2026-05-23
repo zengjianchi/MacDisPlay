@@ -36,7 +36,7 @@ class ResolutionRowView: NSView {
         if let ta = trackingArea {
             removeTrackingArea(ta)
         }
-        let opts: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect]
+        let opts: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways, .inVisibleRect]
         trackingArea = NSTrackingArea(rect: bounds, options: opts, owner: self, userInfo: nil)
         addTrackingArea(trackingArea!)
         super.updateTrackingAreas()
@@ -483,6 +483,28 @@ class DisplayHeaderView: NSView {
             sender.state = sender.state == .on ? .off : .on
         }
     }
+    
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+    
+    override func mouseDown(with event: NSEvent) {
+        // Accept mouseDown event
+    }
+    
+    override func mouseUp(with event: NSEvent) {
+        let localPoint = convert(event.locationInWindow, from: nil)
+        if toggleSwitch.frame.contains(localPoint) {
+            return
+        }
+        
+        if let appDelegate = AppDelegate.shared {
+            let current = appDelegate.isDisplayCollapsed[displayID] ?? false
+            appDelegate.isDisplayCollapsed[displayID] = !current
+            appDelegate.updateMenu()
+        }
+    }
 }
 
 class BrightnessSliderView: NSView {
@@ -564,6 +586,7 @@ class BrightnessSliderView: NSView {
     @objc func sliderChanged(_ sender: NSSlider) {
         let val = Float(sender.doubleValue)
         percentLabel.stringValue = "\(Int(val * 100))%"
+        DisplayManager.shared.cancelPendingBrightnessTasks(for: displayID)
         _ = DisplayManager.shared.setBrightness(for: displayID, level: val)
     }
 }
@@ -576,6 +599,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // UI states
     var activeFilters: [CGDirectDisplayID: Set<ResolutionFilter>] = [:]
     var isCollapsed: [CGDirectDisplayID: Bool] = [:]
+    var isDisplayCollapsed: [CGDirectDisplayID: Bool] = [:]
+    var displayNamesCache: [CGDirectDisplayID: String] = [:]
     
     // User Defaults keys
     private let autoDisableKey = "autoDisableWhenConnected"
@@ -670,12 +695,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     
     // Get localized display name
     private func getDisplayName(for displayID: CGDirectDisplayID) -> String {
+        if CGDisplayIsBuiltin(displayID) != 0 {
+            return "内建视网膜显示屏"
+        }
         for screen in NSScreen.screens {
             if let screenID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID, screenID == displayID {
-                return screen.localizedName
+                let name = screen.localizedName
+                displayNamesCache[displayID] = name
+                return name
             }
         }
-        return CGDisplayIsBuiltin(displayID) != 0 ? "内建视网膜显示屏" : "外接显示器 (ID: \(displayID))"
+        if let cachedName = displayNamesCache[displayID] {
+            return cachedName
+        }
+        return "外接显示器 (ID: \(displayID))"
     }
     
     // Build stylized resolution title using NSAttributedString
@@ -737,64 +770,68 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let isDisabled = DisplayManager.shared.isDisplayDisabled(displayID: displayID)
             let collapsed = isCollapsed[displayID] ?? false
             let filters = activeFilters[displayID] ?? [.all]
+            let displayCollapsed = isDisplayCollapsed[displayID] ?? false
             
             // 1. Display Header & Toggle Switch item
             let headerItem = NSMenuItem()
             let headerView = DisplayHeaderView(
                 displayID: displayID,
-                name: name,
+                name: (displayCollapsed ? "▶ " : "▼ ") + name,
                 isBuiltin: isBuiltin,
                 isDisabled: isDisabled
             )
             headerItem.view = headerView
             menu.addItem(headerItem)
             
-            // 2. Brightness Slider View
-            if let currentBrightness = DisplayManager.shared.getBrightness(for: displayID) {
-                let sliderItem = NSMenuItem()
-                let sliderView = BrightnessSliderView(displayID: displayID, initialValue: currentBrightness)
-                sliderItem.view = sliderView
-                if isDisabled {
-                    sliderView.slider.isEnabled = false
-                    sliderView.slider.doubleValue = 0.0
-                    sliderView.percentLabel.stringValue = "0%"
+            // Only add the rest of the display controls if the display is NOT collapsed
+            if !displayCollapsed {
+                // 2. Brightness Slider View
+                if let currentBrightness = DisplayManager.shared.getBrightness(for: displayID) {
+                    let sliderItem = NSMenuItem()
+                    let sliderView = BrightnessSliderView(displayID: displayID, initialValue: currentBrightness)
+                    sliderItem.view = sliderView
+                    if isDisabled {
+                        sliderView.slider.isEnabled = false
+                        sliderView.slider.doubleValue = 0.0
+                        sliderView.percentLabel.stringValue = "0%"
+                    }
+                    menu.addItem(sliderItem)
+                } else {
+                    let noBrightnessItem = NSMenuItem(title: "    亮度调节：此显示器不支持", action: nil, keyEquivalent: "")
+                    noBrightnessItem.isEnabled = false
+                    noBrightnessItem.attributedTitle = NSAttributedString(string: "    亮度调节：此显示器不支持", attributes: [
+                        .font: NSFont.systemFont(ofSize: 11),
+                        .foregroundColor: NSColor.secondaryLabelColor
+                    ])
+                    menu.addItem(noBrightnessItem)
                 }
-                menu.addItem(sliderItem)
-            } else {
-                let noBrightnessItem = NSMenuItem(title: "    亮度调节：此显示器不支持", action: nil, keyEquivalent: "")
-                noBrightnessItem.isEnabled = false
-                noBrightnessItem.attributedTitle = NSAttributedString(string: "    亮度调节：此显示器不支持", attributes: [
-                    .font: NSFont.systemFont(ofSize: 11),
-                    .foregroundColor: NSColor.secondaryLabelColor
-                ])
-                menu.addItem(noBrightnessItem)
-            }
-            
-            // 3. Resolutions Header (Collapsible toggle custom view)
-            let collapseItem = NSMenuItem()
-            let collapseView = CollapseHeaderView(
-                displayID: displayID,
-                isCollapsed: collapsed,
-                isDisabled: isDisabled
-            )
-            collapseItem.view = collapseView
-            menu.addItem(collapseItem)
-            
-            // Show filter and resolution items if not collapsed and not disabled
-            if !collapsed && !isDisabled {
-                // 3.1. Resolution Filter Bar View
-                let filterItem = NSMenuItem()
-                let filterView = ResolutionFilterView(displayID: displayID, activeFilters: filters)
-                filterItem.view = filterView
-                menu.addItem(filterItem)
                 
-                // 3.2. Resolutions Scroll List View
-                let filteredModes = DisplayManager.shared.getFilteredModes(for: displayID, filters: filters)
-                if let currentMode = CGDisplayCopyDisplayMode(displayID) {
-                    let scrollItem = NSMenuItem()
-                    let scrollView = ResolutionScrollAreaView(displayID: displayID, modes: filteredModes, currentMode: currentMode)
-                    scrollItem.view = scrollView
-                    menu.addItem(scrollItem)
+                // 3. Resolutions Header (Collapsible toggle custom view)
+                let collapseItem = NSMenuItem()
+                let collapseView = CollapseHeaderView(
+                    displayID: displayID,
+                    isCollapsed: collapsed,
+                    isDisabled: isDisabled
+                )
+                collapseItem.view = collapseView
+                menu.addItem(collapseItem)
+                
+                // Show filter and resolution items if not collapsed and not disabled
+                if !collapsed && !isDisabled {
+                    // 3.1. Resolution Filter Bar View
+                    let filterItem = NSMenuItem()
+                    let filterView = ResolutionFilterView(displayID: displayID, activeFilters: filters)
+                    filterItem.view = filterView
+                    menu.addItem(filterItem)
+                    
+                    // 3.2. Resolutions Scroll List View
+                    let filteredModes = DisplayManager.shared.getFilteredModes(for: displayID, filters: filters)
+                    if let currentMode = CGDisplayCopyDisplayMode(displayID) {
+                        let scrollItem = NSMenuItem()
+                        let scrollView = ResolutionScrollAreaView(displayID: displayID, modes: filteredModes, currentMode: currentMode)
+                        scrollItem.view = scrollView
+                        menu.addItem(scrollItem)
+                    }
                 }
             }
             
@@ -807,6 +844,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         autoDisableItem.state = autoDisableWhenConnected ? .on : .off
         autoDisableItem.isEnabled = (builtin != nil)
         menu.addItem(autoDisableItem)
+        
+        // Launch at login preference item
+        let launchAtLoginItem = NSMenuItem(title: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        launchAtLoginItem.target = self
+        launchAtLoginItem.state = isLaunchAgentEnabled ? .on : .off
+        menu.addItem(launchAtLoginItem)
         
         menu.addItem(NSMenuItem.separator())
         
@@ -842,6 +885,57 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 _ = DisplayManager.shared.enableDisplay(b)
             }
         }
+        updateMenu()
+    }
+    
+    // MARK: - Launch at Login Helpers
+    
+    private var launchAgentURL: URL {
+        let libraryDir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
+        return libraryDir.appendingPathComponent("LaunchAgents/com.zengjianchi.MacDisplay.plist")
+    }
+    
+    private var isLaunchAgentEnabled: Bool {
+        return FileManager.default.fileExists(atPath: launchAgentURL.path)
+    }
+    
+    private func setLaunchAgentEnabled(_ enabled: Bool) {
+        let url = launchAgentURL
+        let fileManager = FileManager.default
+        
+        if enabled {
+            let appPath = Bundle.main.bundlePath
+            let plistContent = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+                <key>Label</key>
+                <string>com.zengjianchi.MacDisplay</string>
+                <key>ProgramArguments</key>
+                <array>
+                    <string>\(appPath)/Contents/MacOS/MacDisplay</string>
+                </array>
+                <key>RunAtLoad</key>
+                <true/>
+                <key>ProcessType</key>
+                <string>Interactive</string>
+            </dict>
+            </plist>
+            """
+            
+            // Ensure LaunchAgents directory exists
+            let launchAgentsDir = url.deletingLastPathComponent()
+            try? fileManager.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true, attributes: nil)
+            
+            try? plistContent.write(to: url, atomically: true, encoding: .utf8)
+        } else {
+            try? fileManager.removeItem(at: url)
+        }
+    }
+    
+    @objc func toggleLaunchAtLogin() {
+        setLaunchAgentEnabled(!isLaunchAgentEnabled)
         updateMenu()
     }
     

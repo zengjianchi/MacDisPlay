@@ -16,6 +16,26 @@ class DisplayManager {
     private var setBrightnessFunc: ((CGDirectDisplayID, Float) -> Int32)?
     private var getBrightnessFunc: ((CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32)?
     
+    private var pendingBrightnessTasks: [CGDirectDisplayID: [DispatchWorkItem]] = [:]
+    
+    func cancelPendingBrightnessTasks(for displayID: CGDirectDisplayID) {
+        if let tasks = pendingBrightnessTasks[displayID] {
+            for task in tasks {
+                task.cancel()
+            }
+        }
+        pendingBrightnessTasks[displayID] = []
+    }
+    
+    private func scheduleBrightnessTask(for displayID: CGDirectDisplayID, level: Float, delay: TimeInterval) {
+        let task = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            _ = self.setBrightness(for: displayID, level: level)
+        }
+        pendingBrightnessTasks[displayID, default: []].append(task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
+    }
+    
     private init() {
         // Dynamically load DisplayServices private framework
         let frameworkPath = "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices"
@@ -32,6 +52,13 @@ class DisplayManager {
         } else {
             print("Warning: DisplayServices private framework could not be loaded dynamically.")
         }
+    }
+    
+    /// Check if a display is Apple-branded or LG UltraFine which natively support macOS display services.
+    private func isAppleOrSupportedHardwareDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+        let vendorID = CGDisplayVendorNumber(displayID)
+        // 1452 is Apple (0x05AC), 7789 is LG (0x1E6D), 1086 is LG (0x043E)
+        return vendorID == 1452 || vendorID == 7789 || vendorID == 1086
     }
     
     /// Get the current display configuration: the built-in display ID (if any) and a list of active external display IDs.
@@ -61,22 +88,26 @@ class DisplayManager {
     
     /// Get brightness of a display.
     func getBrightness(for displayID: CGDirectDisplayID) -> Float? {
+        if CGDisplayIsBuiltin(displayID) != 0 {
+            if let getBrightness = getBrightnessFunc {
+                var level: Float = 0.0
+                let res = getBrightness(displayID, &level)
+                if res == 0 {
+                    return level
+                }
+            }
+        }
+        
         let savedKey = "brightness_\(displayID)"
         if UserDefaults.standard.object(forKey: savedKey) != nil {
             return UserDefaults.standard.float(forKey: savedKey)
         }
         
         if CGDisplayIsBuiltin(displayID) != 0 {
-            guard let getBrightness = getBrightnessFunc else { return nil }
-            var level: Float = 0.0
-            let res = getBrightness(displayID, &level)
-            if res == 0 {
-                UserDefaults.standard.set(level, forKey: savedKey)
-                return level
-            }
+            return nil
         } else {
-            // For external displays, first try hardware control via DisplayServices
-            if let getBrightness = getBrightnessFunc {
+            // For external displays, first try hardware control via DisplayServices if it's Apple/LG
+            if isAppleOrSupportedHardwareDisplay(displayID), let getBrightness = getBrightnessFunc {
                 var level: Float = 0.0
                 let res = getBrightness(displayID, &level)
                 if res == 0 {
@@ -93,7 +124,6 @@ class DisplayManager {
             }
             return 1.0 // Default to 100%
         }
-        return nil
     }
     
     /// Set brightness of a display.
@@ -107,9 +137,9 @@ class DisplayManager {
             let res = setBrightness(displayID, level)
             return res == 0
         } else {
-            // For external displays, first try hardware control
+            // For external displays, first try hardware control if it's Apple/LG
             var hardwareSuccess = false
-            if let setBrightness = setBrightnessFunc {
+            if isAppleOrSupportedHardwareDisplay(displayID), let setBrightness = setBrightnessFunc {
                 let res = setBrightness(displayID, level)
                 hardwareSuccess = (res == 0)
             }
@@ -221,16 +251,13 @@ class DisplayManager {
             return false
         }
         
+        cancelPendingBrightnessTasks(for: displayID)
         print("disableDisplay: Setting brightness to 0.0...")
         let _ = setBrightness(for: displayID, level: 0.0)
         
         // Retry setting brightness after delay to ensure it takes effect
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            _ = self.setBrightness(for: displayID, level: 0.0)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            _ = self.setBrightness(for: displayID, level: 0.0)
-        }
+        scheduleBrightnessTask(for: displayID, level: 0.0, delay: 0.5)
+        scheduleBrightnessTask(for: displayID, level: 0.0, delay: 1.2)
         
         return true
     }
@@ -249,16 +276,13 @@ class DisplayManager {
             targetBrightness = UserDefaults.standard.float(forKey: savedKey)
         }
         
+        cancelPendingBrightnessTasks(for: displayID)
         print("enableDisplay: Restoring brightness to \(targetBrightness)...")
         let _ = setBrightness(for: displayID, level: targetBrightness)
         
         // Retry restoring brightness after delay to ensure it takes effect
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            _ = self.setBrightness(for: displayID, level: targetBrightness)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            _ = self.setBrightness(for: displayID, level: targetBrightness)
-        }
+        scheduleBrightnessTask(for: displayID, level: targetBrightness, delay: 0.5)
+        scheduleBrightnessTask(for: displayID, level: targetBrightness, delay: 1.2)
         
         return true
     }
